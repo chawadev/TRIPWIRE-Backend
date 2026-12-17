@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
@@ -126,5 +127,100 @@ func (s *Service) Register(ctx context.Context, req CreateDecisionRequest) (*Dec
 		return nil, err
 	}
 	util.Info("decision registered", "id", d.ID, "reference", d.Reference, "owner", d.Owner)
+	return d, nil
+}
+
+// SetTripwires replaces a decision's embedded tripwire list (used by the
+// tripwires domain after generation/validation).
+func (s *Service) SetTripwires(ctx context.Context, idOrRef string, tw []Tripwire) error {
+	d, err := s.repo.FindByIDOrReference(ctx, idOrRef)
+	if err != nil {
+		return err
+	}
+	if d == nil {
+		return ErrNotFound
+	}
+	return s.repo.SetTripwires(ctx, d.ID, tw)
+}
+
+// Update applies partial edits to an existing decision (found by id or
+// reference) and records an audit-trail history entry.
+func (s *Service) Update(ctx context.Context, idOrRef string, req UpdateDecisionRequest) (*Decision, error) {
+	d, err := s.repo.FindByIDOrReference(ctx, idOrRef)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
+		return nil, ErrNotFound
+	}
+
+	if req.Title != nil {
+		d.Title = strings.TrimSpace(*req.Title)
+	}
+	if req.WhatDecided != nil {
+		d.WhatDecided = strings.TrimSpace(*req.WhatDecided)
+	}
+	if req.Rationale != nil {
+		d.WhyDecided = strings.TrimSpace(*req.Rationale)
+	}
+	if req.Owner != nil {
+		d.Owner = strings.TrimSpace(*req.Owner)
+	}
+	if req.OwnerRole != nil {
+		d.OwnerRole = strings.TrimSpace(*req.OwnerRole)
+	}
+	if req.Lifecycle != nil {
+		d.Lifecycle = *req.Lifecycle
+	}
+	if req.NextReview != nil {
+		d.NextReview = strings.TrimSpace(*req.NextReview)
+	}
+	if req.Project != nil {
+		d.Project = strings.TrimSpace(*req.Project)
+	}
+	if req.Alternatives != nil {
+		d.Alternatives = *req.Alternatives
+	}
+	if req.Assumptions != nil {
+		assumptions := make([]Assumption, 0, len(*req.Assumptions))
+		for i, a := range *req.Assumptions {
+			confidence := a.Confidence
+			if confidence != "High" && confidence != "Medium" && confidence != "Low" {
+				confidence = "Medium"
+			}
+			assumptions = append(assumptions, Assumption{
+				// Preserve client-supplied ids when present so external
+				// references to an assumption don't break on edit.
+				ID:          a.ID,
+				Statement:   a.Statement,
+				Confidence:  confidence,
+				Status:      "Unverified",
+				Description: a.Description,
+			})
+			if assumptions[i].ID == "" {
+				assumptions[i].ID = fmt.Sprintf("a-%s-%d", primitive.NewObjectID().Hex()[20:], i)
+			}
+		}
+		d.Assumptions = assumptions
+	}
+
+	if strings.TrimSpace(d.Title) == "" || strings.TrimSpace(d.WhatDecided) == "" {
+		return nil, fmt.Errorf("title and whatDecided cannot be empty")
+	}
+
+	today := nowDate()
+	d.LastReviewed = today
+	entry := HistoryEntry{
+		Date:   today,
+		Type:   "update",
+		Label:  "Decision updated",
+		Detail: "Edited via TRIPWIRE",
+	}
+	d.History = append(d.History, entry)
+
+	if err := s.repo.Update(ctx, d, entry); err != nil {
+		return nil, err
+	}
+	util.Info("decision updated", "id", d.ID, "reference", d.Reference)
 	return d, nil
 }

@@ -8,4 +8,5 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler) {
 	rg.GET("", h.List)
 	rg.GET("/:id", h.Get)
 	rg.POST("", h.Register)
+	rg.PATCH("/:id", h.Update)
 }

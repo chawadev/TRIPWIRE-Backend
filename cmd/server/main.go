@@ -28,6 +28,7 @@ import (
 	"tripwireserver/internal/integrations/jira"
 	"tripwireserver/internal/middleware"
 	"tripwireserver/internal/routes"
+	"tripwireserver/internal/tripwires"
 	"tripwireserver/internal/util"
 )
 
@@ -118,6 +119,11 @@ func main() {
 	discoverySvc := discovery.NewService(discoveryRepo, jiraService, geminiGen, decisionSvc, cfg.JiraProjectKey)
 	discoveryHandler := discovery.NewHandler(discoverySvc)
 
+	// --- Tripwires domain ---
+	// Tripwires live embedded on decision docs; generation needs Gemini.
+	tripwireSvc := tripwires.NewService(decisionSvc, geminiGen)
+	tripwireHandler := tripwires.NewHandler(tripwireSvc)
+
 	// --- HTTP server ---
 	if cfg.LogLevel != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -128,6 +134,7 @@ func main() {
 		Decisions: decisionHandler,
 		Jira:      jiraHandler,
 		Discovery: discoveryHandler,
+		Tripwires: tripwireHandler,
 	})
 
 	srv := &http.Server{

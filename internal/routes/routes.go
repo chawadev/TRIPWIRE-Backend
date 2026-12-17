@@ -11,6 +11,7 @@ import (
 	"tripwireserver/internal/decisions"
 	"tripwireserver/internal/discovery"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/tripwires"
 )
 
 // Deps carries everything route registration needs. Add new domain services
@@ -24,6 +25,9 @@ type Deps struct {
 	// its /discovery routes are skipped but /integrations/jira/sync still
 	// registers if Jira is configured (it returns 503 without Gemini).
 	Discovery *discovery.Handler
+	// Tripwires is nil only if the decisions service is missing; generation
+	// additionally needs Gemini (503 without it).
+	Tripwires *tripwires.Handler
 }
 
 // Register wires all routes onto the engine. Middleware is applied by the
@@ -39,6 +43,9 @@ func Register(r *gin.Engine, deps Deps) {
 
 	// Domain groups. Each domain owns its route table in its own package.
 	decisions.RegisterRoutes(v1.Group("/decisions"), deps.Decisions)
+	if deps.Tripwires != nil {
+		tripwires.RegisterRoutes(v1.Group("/tripwires"), deps.Tripwires)
+	}
 	if deps.Discovery != nil {
 		discovery.RegisterRoutes(v1.Group("/discovery"), deps.Discovery)
 	}

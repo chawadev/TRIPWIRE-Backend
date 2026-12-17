@@ -45,9 +45,23 @@ type Tripwire struct {
 	Description      string `json:"description" bson:"description"`
 	DecisionID       string `json:"decisionId" bson:"decisionId"`
 	DecisionTitle    string `json:"decisionTitle" bson:"decisionTitle"`
-	ConditionType    string `json:"conditionType" bson:"conditionType"`
+	// Assumption is the decision assumption this tripwire watches — the thing
+	// that must remain true for the decision to stay valid.
+	Assumption       string `json:"assumption,omitempty" bson:"assumption,omitempty"`
+	ConditionType    string `json:"conditionType" bson:"conditionType"` // Deadline | Threshold | StatusChange | Keyword | Manual
 	ConditionSummary string `json:"conditionSummary" bson:"conditionSummary"`
+	// Deadline/threshold and evaluation method refine when/how the condition
+	// is checked ("by 2027-01-31", "scheduled daily", "event-driven").
+	Deadline         string `json:"deadline,omitempty" bson:"deadline,omitempty"`
+	EvaluationMethod string `json:"evaluationMethod,omitempty" bson:"evaluationMethod,omitempty"` // Scheduled | Event-driven
 	DataSource       string `json:"dataSource" bson:"dataSource"` // Jira | Confluence | GitHub | Manual
+	// EvaluationScope says whether TRIPWIRE's connected sources can evaluate
+	// this tripwire ("Connected") or it needs metrics from systems TRIPWIRE
+	// cannot access ("External"). External tripwires carry ExternalMetrics —
+	// what must be monitored and why — as a monitoring requirement only;
+	// TRIPWIRE defines the requirement, it does not collect the metric.
+	EvaluationScope  string `json:"evaluationScope" bson:"evaluationScope"` // Connected | External
+	ExternalMetrics  string `json:"externalMetrics,omitempty" bson:"externalMetrics,omitempty"`
 	LastChecked      string `json:"lastChecked" bson:"lastChecked"`
 	LastResult       string `json:"lastResult" bson:"lastResult"`
 	Status           string `json:"status" bson:"status"` // Monitoring | Fired | Paused | Resolved
@@ -114,7 +128,24 @@ type CreateDecisionRequest struct {
 // AssumptionInput is the assumption shape accepted on creation (no id/status
 // yet — the service assigns those).
 type AssumptionInput struct {
+	ID          string `json:"id"` // optional — preserved on update when sent back
 	Statement   string `json:"statement" binding:"required"`
 	Confidence  string `json:"confidence"`
 	Description string `json:"description"`
+}
+
+// UpdateDecisionRequest is the PATCH /api/v1/decisions/:id body. Every field
+// is optional — only supplied fields change. Assumptions, when supplied,
+// replace the whole list (ids are preserved when the client sends them).
+type UpdateDecisionRequest struct {
+	Title        *string            `json:"title"`
+	WhatDecided  *string            `json:"whatDecided"`
+	Rationale    *string            `json:"rationale"` // maps to whyDecided
+	Owner        *string            `json:"owner"`
+	OwnerRole    *string            `json:"ownerRole"`
+	Lifecycle    *string            `json:"lifecycle"`
+	NextReview   *string            `json:"nextReview"` // YYYY-MM-DD
+	Project      *string            `json:"project"`
+	Alternatives *[]string          `json:"alternatives"`
+	Assumptions  *[]AssumptionInput `json:"assumptions"`
 }

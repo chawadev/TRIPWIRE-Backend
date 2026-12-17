@@ -88,6 +88,41 @@ func (r *Repository) Create(ctx context.Context, d *Decision) error {
 	return err
 }
 
+// SetTripwires replaces a decision's embedded tripwire list. Used by the
+// tripwires domain after Gemini-generated candidates are validated.
+func (r *Repository) SetTripwires(ctx context.Context, id string, tripwires []Tripwire) error {
+	_, err := r.col.UpdateOne(ctx,
+		bson.D{{Key: "id", Value: id}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "tripwires", Value: tripwires}}}},
+	)
+	return err
+}
+
+// Update writes the editable fields of an existing decision and appends the
+// supplied history entry in the same operation.
+func (r *Repository) Update(ctx context.Context, d *Decision, entry HistoryEntry) error {
+	_, err := r.col.UpdateOne(ctx,
+		bson.D{{Key: "id", Value: d.ID}},
+		bson.D{
+			{Key: "$set", Value: bson.D{
+				{Key: "title", Value: d.Title},
+				{Key: "whatDecided", Value: d.WhatDecided},
+				{Key: "whyDecided", Value: d.WhyDecided},
+				{Key: "owner", Value: d.Owner},
+				{Key: "ownerRole", Value: d.OwnerRole},
+				{Key: "lifecycle", Value: d.Lifecycle},
+				{Key: "nextReview", Value: d.NextReview},
+				{Key: "project", Value: d.Project},
+				{Key: "alternatives", Value: d.Alternatives},
+				{Key: "assumptions", Value: d.Assumptions},
+				{Key: "lastReviewed", Value: d.LastReviewed},
+			}},
+			{Key: "$push", Value: bson.D{{Key: "history", Value: entry}}},
+		},
+	)
+	return err
+}
+
 // nowDate returns today's date as YYYY-MM-DD (UTC).
 func nowDate() string {
 	return time.Now().UTC().Format("2006-01-02")

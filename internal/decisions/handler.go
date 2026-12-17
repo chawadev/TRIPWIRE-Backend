@@ -47,6 +47,27 @@ func (h *Handler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, d)
 }
 
+// Update handles PATCH /api/v1/decisions/:id — partial edits to an existing
+// decision. The id may be the internal id or the human reference.
+func (h *Handler) Update(c *gin.Context) {
+	var req UpdateDecisionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	d, err := h.svc.Update(c.Request.Context(), c.Param("id"), req)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "decision not found"})
+			return
+		}
+		util.Error("failed to update decision", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update decision"})
+		return
+	}
+	c.JSON(http.StatusOK, d)
+}
+
 // Register handles POST /api/v1/decisions → created Decision.
 func (h *Handler) Register(c *gin.Context) {
 	var req CreateDecisionRequest
