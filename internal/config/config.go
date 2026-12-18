@@ -34,6 +34,13 @@ type Config struct {
 	GeminiAPIKey string
 	GeminiModel  string
 
+	// ForgeSharedSecret authenticates Forge resolver → backend calls. When
+	// set, every API request must carry it (X-Tripwire-Secret) plus the
+	// installation's cloudId. When empty AND AppEnv=="development", requests
+	// fall back to the X-Dev-Tenant-Id header / "local" tenant — this path is
+	// impossible in production because production always sets the secret.
+	ForgeSharedSecret string
+
 	// LogLevel is the minimum slog level: debug|info|warn|error.
 	LogLevel string
 
@@ -57,19 +64,20 @@ func Load() Config {
 	}
 
 	return Config{
-		Port:           normalizePort(envOr("PORT", "8080")),
-		AppEnv:         appEnv,
-		MongoURI:       firstEnv("MONGODB_URI", "MONGO_URI", "mongodb://localhost:27017"),
-		MongoDB:        firstEnv("MONGODB_DATABASE", "MONGO_DB", "tripwire"),
-		JiraBaseURL:    firstEnv("ATLASSIAN_BASE_URL", "JIRA_BASE_URL", ""),
-		JiraEmail:      firstEnv("ATLASSIAN_EMAIL", "JIRA_EMAIL", ""),
-		JiraAPIToken:   firstEnv("ATLASSIAN_API_TOKEN", "JIRA_API_TOKEN", ""),
-		JiraProjectKey: envOr("JIRA_PROJECT_KEY", ""),
-		JiraAPIVersion: envOr("JIRA_API_VERSION", "3"),
-		GeminiAPIKey:   envOr("GEMINI_API_KEY", ""),
-		GeminiModel:    envOr("GEMINI_MODEL", ""),
-		LogLevel:       envOr("LOG_LEVEL", "info"),
-		LogFormat:      logFormat,
+		Port:              normalizePort(envOr("PORT", "8080")),
+		AppEnv:            appEnv,
+		MongoURI:          firstEnv("MONGODB_URI", "MONGO_URI", "mongodb://localhost:27017"),
+		MongoDB:           firstEnv("MONGODB_DATABASE", "MONGO_DB", "tripwire"),
+		JiraBaseURL:       firstEnv("ATLASSIAN_BASE_URL", "JIRA_BASE_URL", ""),
+		JiraEmail:         firstEnv("ATLASSIAN_EMAIL", "JIRA_EMAIL", ""),
+		JiraAPIToken:      firstEnv("ATLASSIAN_API_TOKEN", "JIRA_API_TOKEN", ""),
+		JiraProjectKey:    envOr("JIRA_PROJECT_KEY", ""),
+		JiraAPIVersion:    envOr("JIRA_API_VERSION", "3"),
+		GeminiAPIKey:      envOr("GEMINI_API_KEY", ""),
+		GeminiModel:       envOr("GEMINI_MODEL", ""),
+		ForgeSharedSecret: envOr("FORGE_SHARED_SECRET", ""),
+		LogLevel:          envOr("LOG_LEVEL", "info"),
+		LogFormat:         logFormat,
 	}
 }
 

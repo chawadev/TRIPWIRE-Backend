@@ -10,7 +10,9 @@ import (
 
 	"tripwireserver/internal/decisions"
 	"tripwireserver/internal/discovery"
+	"tripwireserver/internal/findings"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/tripwires"
 )
 
@@ -28,6 +30,12 @@ type Deps struct {
 	// Tripwires is nil only if the decisions service is missing; generation
 	// additionally needs Gemini (503 without it).
 	Tripwires *tripwires.Handler
+	// Tenants exposes installation lifecycle endpoints (current project,
+	// uninstall). Nil only if MongoDB is unavailable.
+	Tenants *tenants.Handler
+	// Findings is nil only if the decisions service is missing — findings
+	// are embedded on decision documents.
+	Findings *findings.Handler
 }
 
 // Register wires all routes onto the engine. Middleware is applied by the
@@ -43,11 +51,17 @@ func Register(r *gin.Engine, deps Deps) {
 
 	// Domain groups. Each domain owns its route table in its own package.
 	decisions.RegisterRoutes(v1.Group("/decisions"), deps.Decisions)
+	if deps.Findings != nil {
+		findings.RegisterRoutes(v1.Group("/findings"), deps.Findings)
+	}
 	if deps.Tripwires != nil {
 		tripwires.RegisterRoutes(v1.Group("/tripwires"), deps.Tripwires)
 	}
 	if deps.Discovery != nil {
 		discovery.RegisterRoutes(v1.Group("/discovery"), deps.Discovery)
+	}
+	if deps.Tenants != nil {
+		tenants.RegisterRoutes(v1.Group("/tenants"), deps.Tenants)
 	}
 
 	// Third-party integrations. Jira routes only exist when credentials

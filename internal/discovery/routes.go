@@ -10,4 +10,6 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler) {
 	rg.GET("", h.List)
 	rg.PATCH("/:id", h.Update)
 	rg.PATCH("/:id/status", h.UpdateStatus)
+	// Production sync path: Forge resolver submits pre-collected evidence.
+	rg.POST("/sync-evidence", h.SyncEvidence)
 }

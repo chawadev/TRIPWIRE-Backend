@@ -7,6 +7,8 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"tripwireserver/internal/tenants"
 )
 
 // Collection is the MongoDB collection backing this domain.
@@ -33,22 +35,37 @@ func NewRepository(db *mongo.Database) *Repository {
 // EnsureIndexes creates indexes this domain relies on. Safe on every boot.
 func (r *Repository) EnsureIndexes(ctx context.Context) error {
 	_, err := r.col.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "status", Value: 1}}},
-		{Keys: bson.D{{Key: "sourceType", Value: 1}}},
+		{Keys: bson.D{
+			{Key: "tenantId", Value: 1},
+			{Key: "status", Value: 1},
+		}},
+		{Keys: bson.D{
+			{Key: "tenantId", Value: 1},
+			{Key: "sourceType", Value: 1},
+		}},
 	})
 	if err != nil {
 		return err
 	}
+	// Issue keys like "NXP-1" are only unique within one installation — the
+	// unique constraint must be compound with tenantId or tenants collide.
 	_, err = r.synced.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "key", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{
+			{Key: "tenantId", Value: 1},
+			{Key: "key", Value: 1},
+		}, Options: options.Index().SetUnique(true)},
 	})
 	return err
 }
 
-// FindAll returns every candidate, newest first.
+// FindAll returns every candidate for the requesting tenant, newest first.
 func (r *Repository) FindAll(ctx context.Context) ([]Candidate, error) {
+	filter, err := tenants.Filter(ctx)
+	if err != nil {
+		return nil, err
+	}
 	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: -1}})
-	cursor, err := r.col.Find(ctx, bson.D{}, opts)
+	cursor, err := r.col.Find(ctx, filter, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -75,8 +92,12 @@ func (r *Repository) FindAll(ctx context.Context) ([]Candidate, error) {
 
 // FindByID returns one candidate by its public id ("dc-...").
 func (r *Repository) FindByID(ctx context.Context, id string) (*Candidate, error) {
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return nil, err
+	}
 	var c Candidate
-	err := r.col.FindOne(ctx, bson.D{{Key: "id", Value: id}}).Decode(&c)
+	err = r.col.FindOne(ctx, filter).Decode(&c)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, nil
 	}
@@ -89,8 +110,12 @@ func (r *Repository) FindByID(ctx context.Context, id string) (*Candidate, error
 // Update writes the editable fields of a candidate (human review edits).
 // Evidence and status are managed by their own code paths.
 func (r *Repository) Update(ctx context.Context, c *Candidate) error {
-	_, err := r.col.UpdateOne(ctx,
-		bson.D{{Key: "id", Value: c.ID}},
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: c.ID}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
 		bson.D{{Key: "$set", Value: bson.D{
 			{Key: "statement", Value: c.Statement},
 			{Key: "rationale", Value: c.Rationale},
@@ -109,31 +134,45 @@ func (r *Repository) SetStatus(ctx context.Context, id, status, decisionID strin
 	if decisionID != "" {
 		set = append(set, bson.E{Key: "decisionId", Value: decisionID})
 	}
-	_, err := r.col.UpdateOne(ctx,
-		bson.D{{Key: "id", Value: id}},
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
 		bson.D{{Key: "$set", Value: set}},
 	)
 	return err
 }
 
-// InsertMany stores validated candidates in one round trip.
+// InsertMany stores validated candidates in one round trip, stamped with the
+// requesting tenant.
 func (r *Repository) InsertMany(ctx context.Context, candidates []Candidate) error {
 	if len(candidates) == 0 {
 		return nil
 	}
+	tid, err := tenants.TenantID(ctx)
+	if err != nil {
+		return err
+	}
 	docs := make([]any, len(candidates))
 	for i := range candidates {
+		candidates[i].TenantID = tid
 		docs[i] = candidates[i]
 	}
-	_, err := r.col.InsertMany(ctx, docs)
+	_, err = r.col.InsertMany(ctx, docs)
 	return err
 }
 
 // UpdateCandidate refreshes the mutable fields of an existing Pending
 // candidate when a re-sync produces the same decision with newer evidence.
 func (r *Repository) UpdateCandidate(ctx context.Context, id string, c Candidate) error {
-	_, err := r.col.UpdateOne(ctx,
-		bson.D{{Key: "id", Value: id}},
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
 		bson.D{{Key: "$set", Value: bson.D{
 			{Key: "rationale", Value: c.Rationale},
 			{Key: "source", Value: c.Source},
@@ -153,7 +192,11 @@ func (r *Repository) FindSyncedByKeys(ctx context.Context, keys []string) (map[s
 	if len(keys) == 0 {
 		return out, nil
 	}
-	cursor, err := r.synced.Find(ctx, bson.D{{Key: "key", Value: bson.D{{Key: "$in", Value: keys}}}})
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "key", Value: bson.D{{Key: "$in", Value: keys}}}})
+	if err != nil {
+		return nil, err
+	}
+	cursor, err := r.synced.Find(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -171,9 +214,17 @@ func (r *Repository) FindSyncedByKeys(ctx context.Context, keys []string) (map[s
 
 // UpsertSyncedIssues records the latest Jira state for each processed issue.
 func (r *Repository) UpsertSyncedIssues(ctx context.Context, issues []SyncedIssue) error {
+	tid, err := tenants.TenantID(ctx)
+	if err != nil {
+		return err
+	}
 	for _, issue := range issues {
+		issue.TenantID = tid
 		_, err := r.synced.ReplaceOne(ctx,
-			bson.D{{Key: "key", Value: issue.Key}},
+			bson.D{
+				{Key: "tenantId", Value: tid},
+				{Key: "key", Value: issue.Key},
+			},
 			issue,
 			options.Replace().SetUpsert(true),
 		)

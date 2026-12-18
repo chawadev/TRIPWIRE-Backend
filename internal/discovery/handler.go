@@ -96,3 +96,32 @@ func (h *Handler) Sync(c *gin.Context) {
 
 	c.JSON(http.StatusOK, result)
 }
+
+// SyncEvidence handles POST /api/v1/discovery/sync-evidence — the production
+// path where a Forge resolver submits the Jira evidence it collected via
+// asApp(). Tenant identity comes from the authenticated request context,
+// never from the payload.
+func (h *Handler) SyncEvidence(c *gin.Context) {
+	var req SyncEvidenceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	if len(req.Issues) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "issues is required"})
+		return
+	}
+
+	result, err := h.svc.SyncEvidence(c.Request.Context(), req)
+	if err != nil {
+		if errors.Is(err, ErrGeminiNotConfigured) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gemini api key not configured"})
+			return
+		}
+		util.Error("discovery sync-evidence failed", "error", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "discovery sync failed"})
+		return
+	}
+
+	c.JSON(http.StatusOK, result)
+}

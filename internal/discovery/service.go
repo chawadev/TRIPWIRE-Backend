@@ -11,6 +11,7 @@ import (
 
 	"tripwireserver/internal/decisions"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/util"
 )
 
@@ -32,15 +33,17 @@ type Service struct {
 	repo       *Repository
 	jira       *jira.Service
 	gemini     Generator
-	decisions  *decisions.Service // for dedup + creating decisions on confirm
+	decisions  *decisions.Service  // for dedup + creating decisions on confirm
+	tenants    *tenants.Repository // for recording the tenant's project choice
 	projectKey string
 }
 
 // NewService constructs the service. gemini may be nil — Sync then returns
 // ErrGeminiNotConfigured. decisionsSvc may be nil — decision dedup is skipped
-// and confirming a candidate won't create a decision record.
-func NewService(repo *Repository, jiraSvc *jira.Service, geminiClient Generator, decisionsSvc *decisions.Service, projectKey string) *Service {
-	return &Service{repo: repo, jira: jiraSvc, gemini: geminiClient, decisions: decisionsSvc, projectKey: projectKey}
+// and confirming a candidate won't create a decision record. tenantsRepo may
+// be nil — the selected project key simply isn't persisted on the tenant.
+func NewService(repo *Repository, jiraSvc *jira.Service, geminiClient Generator, decisionsSvc *decisions.Service, tenantsRepo *tenants.Repository, projectKey string) *Service {
+	return &Service{repo: repo, jira: jiraSvc, gemini: geminiClient, decisions: decisionsSvc, tenants: tenantsRepo, projectKey: projectKey}
 }
 
 // ErrGeminiNotConfigured is returned when sync is attempted without a Gemini key.
@@ -188,28 +191,51 @@ func firstJiraKey(source string) string {
 	return ""
 }
 
-// Sync runs the incremental discovery pipeline:
-//  1. Fetch Jira issues (JQL scoped to the configured project by default).
-//  2. Check MongoDB for each issue's last-seen state (synced_issues).
-//  3. Skip unchanged issues; for new/updated ones, fetch comments and diff
-//     them against stored comment timestamps to collect only changed evidence.
-//  4. Ask Gemini to extract potential decisions as JSON.
-//  5. Validate each candidate: required fields, enum values, and — critically —
-//     that the quoted evidence actually appears in the source material.
-//  6. Deduplicate against existing candidates and official decisions, then
-//     insert new candidates / refresh matching Pending ones.
-//  7. Record the new Jira state so the next sync can skip unchanged issues.
+// EvidenceComment is one Jira comment in the neutral evidence format shared
+// by the dev Jira-fetch path and the Forge-submitted path.
+type EvidenceComment struct {
+	ID      string `json:"id"`
+	Author  string `json:"author"`
+	Body    string `json:"body"`
+	Created string `json:"created"`
+	Updated string `json:"updated"`
+}
+
+// EvidenceIssue is one Jira issue plus its comments in the neutral format
+// the pipeline consumes. Comments == nil means "not fetched yet" (the dev
+// path fetches lazily per changed issue); a non-nil slice — even empty —
+// means the caller already supplied them (Forge path).
+type EvidenceIssue struct {
+	Key         string            `json:"key"`
+	ID          string            `json:"id"` // Jira numeric id
+	Summary     string            `json:"summary"`
+	Description string            `json:"description"`
+	Type        string            `json:"type"`
+	Status      string            `json:"status"`
+	Updated     string            `json:"updated"`
+	Comments    []EvidenceComment `json:"comments"`
+}
+
+// SyncEvidenceRequest is the POST /api/v1/discovery/sync-evidence body —
+// the evidence bundle a Forge resolver collected via asApp() on the
+// customer's own site. The backend trusts the tenant only because the
+// request arrived through the Forge-authenticated channel (shared secret +
+// cloudId headers set by the resolver, not the browser).
+type SyncEvidenceRequest struct {
+	// ProjectKey is the Jira project key the tenant selected (e.g. "NXP").
+	ProjectKey string `json:"projectKey"`
+	// Limit caps how many issues are processed (default 25, max 50).
+	Limit  int             `json:"limit"`
+	Issues []EvidenceIssue `json:"issues" binding:"required"`
+}
+
+// Sync runs the dev-path pipeline: fetch issues from Jira using the
+// configured (development-only) credentials, then hand off to syncIssues.
 func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error) {
-	if s.gemini == nil {
-		return nil, ErrGeminiNotConfigured
-	}
 	if s.jira == nil {
 		return nil, fmt.Errorf("jira service not configured")
 	}
 
-	result := &SyncResult{}
-
-	// --- 1. Fetch issues -------------------------------------------------
 	jql := strings.TrimSpace(req.JQL)
 	if jql == "" && s.projectKey != "" {
 		jql = fmt.Sprintf(`project = "%s" ORDER BY updated DESC`, s.projectKey)
@@ -220,7 +246,60 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 		return nil, fmt.Errorf("fetching jira issues: %w", err)
 	}
 
-	limit := req.Limit
+	converted := make([]EvidenceIssue, len(issues))
+	for i, issue := range issues {
+		converted[i] = EvidenceIssue{
+			Key:         issue.Key,
+			ID:          issue.ID,
+			Summary:     issue.Summary,
+			Description: issue.Description,
+			Type:        issue.Type,
+			Status:      issue.Status,
+			Updated:     issue.Updated,
+			// Comments stay nil — fetched lazily only for changed issues.
+		}
+	}
+	return s.syncIssues(ctx, converted, req.Limit)
+}
+
+// SyncEvidence runs the production pipeline: the Forge resolver already
+// fetched issues + comments via asApp(), so this skips Jira entirely and
+// goes straight to incremental diff → Gemini → validate → dedup → persist.
+func (s *Service) SyncEvidence(ctx context.Context, req SyncEvidenceRequest) (*SyncResult, error) {
+	// Remember the tenant's project choice so the selection survives reloads.
+	if s.tenants != nil && req.ProjectKey != "" {
+		if tid, err := tenants.Require(ctx); err == nil {
+			if err := s.tenants.SetProjectKey(ctx, tid, req.ProjectKey); err != nil {
+				util.Warn("sync-evidence: failed to store project key", "error", err)
+			}
+		}
+	}
+	if len(req.Issues) == 0 {
+		return &SyncResult{}, nil
+	}
+	return s.syncIssues(ctx, req.Issues, req.Limit)
+}
+
+// syncIssues is the shared incremental pipeline. issues carry whatever
+// evidence the caller could collect; comments are fetched via the dev Jira
+// client only when missing (Comments == nil) and only for changed issues.
+//
+//  1. Check MongoDB for each issue's last-seen state (synced_issues).
+//  2. Skip unchanged issues; for new/updated ones diff comments against
+//     stored timestamps to collect only changed evidence.
+//  3. Ask Gemini to extract potential decisions as JSON.
+//  4. Validate each candidate: required fields, enum values, and — critically —
+//     that the quoted evidence actually appears in the source material.
+//  5. Deduplicate against existing candidates and official decisions, then
+//     insert new candidates / refresh matching Pending ones.
+//  6. Record the new Jira state so the next sync can skip unchanged issues.
+func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit int) (*SyncResult, error) {
+	if s.gemini == nil {
+		return nil, ErrGeminiNotConfigured
+	}
+
+	result := &SyncResult{}
+
 	if limit <= 0 {
 		limit = defaultSyncLimit
 	}
@@ -232,7 +311,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 	}
 	result.IssuesScanned = len(issues)
 
-	// --- 2. Check MongoDB for last-seen state -----------------------------
+	// --- 1. Check MongoDB for last-seen state -----------------------------
 	keys := make([]string, len(issues))
 	for i, issue := range issues {
 		keys[i] = issue.Key
@@ -242,7 +321,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 		return nil, fmt.Errorf("loading synced issue state: %w", err)
 	}
 
-	// --- 3. Collect evidence only for new/changed issues ------------------
+	// --- 2. Collect evidence only for new/changed issues ------------------
 	var evidence strings.Builder
 	processed := make([]SyncedIssue, 0, len(issues))
 	// IDs the model is allowed to cite — used to validate its evidence refs.
@@ -255,17 +334,31 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 			continue // unchanged — don't send it to Gemini again
 		}
 
-		comments, err := s.jira.GetIssueComments(ctx, issue.Key)
-		if err != nil {
-			util.Warn("sync: failed to fetch comments", "issue", issue.Key, "error", err)
-			continue // a comment failure shouldn't sink the whole sync
+		comments := issue.Comments
+		if comments == nil {
+			// Dev path: comments weren't supplied — fetch them now, but only
+			// because this issue actually changed.
+			if s.jira == nil {
+				continue
+			}
+			jc, err := s.jira.GetIssueComments(ctx, issue.Key)
+			if err != nil {
+				util.Warn("sync: failed to fetch comments", "issue", issue.Key, "error", err)
+				continue // a comment failure shouldn't sink the whole sync
+			}
+			result.CommentsScanned += len(jc)
+			comments = make([]EvidenceComment, len(jc))
+			for i, c := range jc {
+				comments[i] = EvidenceComment{ID: c.ID, Author: c.Author, Body: c.Body, Created: c.Created, Updated: c.Updated}
+			}
+		} else {
+			result.CommentsScanned += len(comments)
 		}
-		result.CommentsScanned += len(comments)
 
 		// Include only comments that are new or edited since the last sync.
 		// For a never-seen issue every comment qualifies.
 		states := make(map[string]string, len(comments))
-		var changed []jira.Comment
+		var changed []EvidenceComment
 		for _, c := range comments {
 			states[c.ID] = c.Updated
 			if !seen || prev.CommentStates[c.ID] != c.Updated {
@@ -370,7 +463,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 		})
 	}
 
-	// --- 6. Deduplicate against existing candidates and decisions ---------
+	// --- 5. Deduplicate against existing candidates and decisions ---------
 	existing, err := s.repo.FindAll(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading existing candidates: %w", err)
@@ -395,7 +488,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 		}
 	}
 
-	// --- 7. Persist: insert new, refresh matching Pending, skip the rest ---
+	// --- 6. Persist: insert new, refresh matching Pending, skip the rest ---
 	toInsert := make([]Candidate, 0, len(validated))
 	for _, c := range validated {
 		ns := normalizeForMatch(c.Statement)

@@ -24,10 +24,12 @@ import (
 	"tripwireserver/internal/database"
 	"tripwireserver/internal/decisions"
 	"tripwireserver/internal/discovery"
+	"tripwireserver/internal/findings"
 	"tripwireserver/internal/integrations/gemini"
 	"tripwireserver/internal/integrations/jira"
 	"tripwireserver/internal/middleware"
 	"tripwireserver/internal/routes"
+	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/tripwires"
 	"tripwireserver/internal/util"
 )
@@ -56,6 +58,16 @@ func main() {
 			util.Error("mongo disconnect failed", "error", err)
 		}
 	}()
+
+	// --- Tenants domain ---
+	// One tenant per Forge installation, keyed by cloudId. The middleware
+	// auto-registers tenants on first authenticated contact and scopes every
+	// downstream query via context.
+	tenantRepo := tenants.NewRepository(db)
+	if err := tenantRepo.EnsureIndexes(ctx); err != nil {
+		util.Warn("failed to ensure tenant indexes", "error", err)
+	}
+	tenantHandler := tenants.NewHandler(tenantRepo)
 
 	// --- Decisions domain ---
 	decisionRepo := decisions.NewRepository(db)
@@ -116,7 +128,7 @@ func main() {
 		geminiGen = geminiClient
 	}
 
-	discoverySvc := discovery.NewService(discoveryRepo, jiraService, geminiGen, decisionSvc, cfg.JiraProjectKey)
+	discoverySvc := discovery.NewService(discoveryRepo, jiraService, geminiGen, decisionSvc, tenantRepo, cfg.JiraProjectKey)
 	discoveryHandler := discovery.NewHandler(discoverySvc)
 
 	// --- Tripwires domain ---
@@ -130,11 +142,17 @@ func main() {
 	}
 	r := gin.New()
 	r.Use(middleware.Logger(), middleware.CORS())
+	// Tenant resolution runs before any domain handler: it authenticates the
+	// caller (Forge shared secret, or dev header in development) and stamps
+	// the tenant id onto the request context for all repositories.
+	r.Use(tenants.Resolve(tenantRepo, cfg.ForgeSharedSecret, cfg.AppEnv))
 	routes.Register(r, routes.Deps{
 		Decisions: decisionHandler,
 		Jira:      jiraHandler,
 		Discovery: discoveryHandler,
 		Tripwires: tripwireHandler,
+		Tenants:   tenantHandler,
+		Findings:  findings.NewHandler(decisionSvc),
 	})
 
 	srv := &http.Server{

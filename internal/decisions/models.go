@@ -40,11 +40,11 @@ type HistoryEntry struct {
 // Decision docs for reads; its own collection/handlers live in the tripwires
 // domain once that is implemented.
 type Tripwire struct {
-	ID               string `json:"id" bson:"id"`
-	Name             string `json:"name" bson:"name"`
-	Description      string `json:"description" bson:"description"`
-	DecisionID       string `json:"decisionId" bson:"decisionId"`
-	DecisionTitle    string `json:"decisionTitle" bson:"decisionTitle"`
+	ID            string `json:"id" bson:"id"`
+	Name          string `json:"name" bson:"name"`
+	Description   string `json:"description" bson:"description"`
+	DecisionID    string `json:"decisionId" bson:"decisionId"`
+	DecisionTitle string `json:"decisionTitle" bson:"decisionTitle"`
 	// Assumption is the decision assumption this tripwire watches — the thing
 	// that must remain true for the decision to stay valid.
 	Assumption       string `json:"assumption,omitempty" bson:"assumption,omitempty"`
@@ -54,17 +54,17 @@ type Tripwire struct {
 	// is checked ("by 2027-01-31", "scheduled daily", "event-driven").
 	Deadline         string `json:"deadline,omitempty" bson:"deadline,omitempty"`
 	EvaluationMethod string `json:"evaluationMethod,omitempty" bson:"evaluationMethod,omitempty"` // Scheduled | Event-driven
-	DataSource       string `json:"dataSource" bson:"dataSource"` // Jira | Confluence | GitHub | Manual
+	DataSource       string `json:"dataSource" bson:"dataSource"`                                 // Jira | Confluence | GitHub | Manual
 	// EvaluationScope says whether TRIPWIRE's connected sources can evaluate
 	// this tripwire ("Connected") or it needs metrics from systems TRIPWIRE
 	// cannot access ("External"). External tripwires carry ExternalMetrics —
 	// what must be monitored and why — as a monitoring requirement only;
 	// TRIPWIRE defines the requirement, it does not collect the metric.
-	EvaluationScope  string `json:"evaluationScope" bson:"evaluationScope"` // Connected | External
-	ExternalMetrics  string `json:"externalMetrics,omitempty" bson:"externalMetrics,omitempty"`
-	LastChecked      string `json:"lastChecked" bson:"lastChecked"`
-	LastResult       string `json:"lastResult" bson:"lastResult"`
-	Status           string `json:"status" bson:"status"` // Monitoring | Fired | Paused | Resolved
+	EvaluationScope string `json:"evaluationScope" bson:"evaluationScope"` // Connected | External
+	ExternalMetrics string `json:"externalMetrics,omitempty" bson:"externalMetrics,omitempty"`
+	LastChecked     string `json:"lastChecked" bson:"lastChecked"`
+	LastResult      string `json:"lastResult" bson:"lastResult"`
+	Status          string `json:"status" bson:"status"` // Monitoring | Fired | Paused | Resolved
 }
 
 // Finding is a detected risk/issue affecting a decision. Findings are owned
@@ -88,6 +88,9 @@ type Finding struct {
 
 // Decision is the aggregate root of this domain.
 type Decision struct {
+	// TenantID scopes the decision to one Forge installation (cloudId).
+	// Never exposed in API responses — set by the repository from context.
+	TenantID     string           `json:"-" bson:"tenantId"`
 	ID           string           `json:"id" bson:"id"`
 	Title        string           `json:"title" bson:"title"`
 	Reference    string           `json:"reference" bson:"reference"`
@@ -114,12 +117,15 @@ type Decision struct {
 // CreateDecisionRequest is the POST /api/v1/decisions body, matching
 // frontend/API.md. Title, WhatDecided, Owner and ReviewDate are required.
 type CreateDecisionRequest struct {
-	Title          string            `json:"title" binding:"required"`
-	WhatDecided    string            `json:"whatDecided" binding:"required"`
-	Rationale      string            `json:"rationale"`
-	Owner          string            `json:"owner" binding:"required"`
-	Lifecycle      string            `json:"lifecycle"`
-	ReviewDate     string            `json:"reviewDate" binding:"required"`
+	Title       string `json:"title" binding:"required"`
+	WhatDecided string `json:"whatDecided" binding:"required"`
+	Rationale   string `json:"rationale"`
+	Owner       string `json:"owner" binding:"required"`
+	Lifecycle   string `json:"lifecycle"`
+	ReviewDate  string `json:"reviewDate" binding:"required"`
+	// Project is the Jira project key this decision belongs to (e.g. "NXP").
+	// When empty, Register derives it from the first Jira ref.
+	Project        string            `json:"project"`
 	JiraRefs       []string          `json:"jiraRefs"`
 	ConfluenceRefs []string          `json:"confluenceRefs"`
 	Assumptions    []AssumptionInput `json:"assumptions"`

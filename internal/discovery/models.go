@@ -17,6 +17,9 @@ type EvidenceItem struct {
 // Candidate is a potential organisational decision extracted from source
 // content. The shape matches frontend/API.md — keep them in sync.
 type Candidate struct {
+	// TenantID scopes the candidate to one Forge installation (cloudId).
+	// Never exposed in API responses — set by the repository from context.
+	TenantID             string         `json:"-" bson:"tenantId"`
 	ID                   string         `json:"id" bson:"id"`
 	Statement            string         `json:"statement" bson:"statement"`
 	Source               string         `json:"source" bson:"source"`
@@ -72,8 +75,9 @@ type SyncResult struct {
 // SyncedIssue records the last-seen Jira state for one issue so the next
 // sync can skip unchanged issues and only send changed evidence to Gemini.
 type SyncedIssue struct {
-	IssueID string `bson:"issueId" json:"issueId"` // Jira's numeric issue id
-	Key     string `bson:"key" json:"key"`         // e.g. "NXP-12"
+	TenantID string `bson:"tenantId" json:"-"`      // scopes sync state per installation
+	IssueID  string `bson:"issueId" json:"issueId"` // Jira's numeric issue id
+	Key      string `bson:"key" json:"key"`         // e.g. "NXP-12"
 	// Updated is Jira's issue-level "updated" timestamp. Any field or comment
 	// change bumps it, so equality means nothing changed.
 	Updated string `bson:"updated" json:"updated"`

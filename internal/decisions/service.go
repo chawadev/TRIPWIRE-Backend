@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -106,7 +107,7 @@ func (s *Service) Register(ctx context.Context, req CreateDecisionRequest) (*Dec
 		CreatedAt:    today,
 		LastReviewed: today,
 		NextReview:   req.ReviewDate,
-		Project:      "General",
+		Project:      resolveProject(req.Project, req.JiraRefs),
 		WhatDecided:  req.WhatDecided,
 		WhyDecided:   req.Rationale,
 		Alternatives: []string{},
@@ -223,4 +224,76 @@ func (s *Service) Update(ctx context.Context, idOrRef string, req UpdateDecision
 	}
 	util.Info("decision updated", "id", d.ID, "reference", d.Reference)
 	return d, nil
+}
+
+// resolveProject picks the Jira project key for a new decision: an explicit
+// project wins, otherwise the prefix of the first Jira ref ("NXP-1" → "NXP"),
+// otherwise "General" for decisions with no Jira linkage.
+func resolveProject(project string, jiraRefs []string) string {
+	if p := strings.TrimSpace(project); p != "" {
+		return p
+	}
+	for _, ref := range jiraRefs {
+		if i := strings.Index(ref, "-"); i > 0 {
+			return ref[:i]
+		}
+	}
+	return "General"
+}
+
+// ListFindings flattens the findings embedded across all of the tenant's
+// decisions, newest detection first.
+func (s *Service) ListFindings(ctx context.Context) ([]Finding, error) {
+	decisions, err := s.repo.FindAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []Finding{}
+	for _, d := range decisions {
+		out = append(out, d.Findings...)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].DetectedAt > out[j].DetectedAt })
+	return out, nil
+}
+
+// ErrFindingNotFound is returned when no embedded finding matches the id.
+var ErrFindingNotFound = errors.New("finding not found")
+
+// SetFindingStatus updates the status of a finding embedded in a decision
+// and appends a history entry to that decision's audit trail.
+func (s *Service) SetFindingStatus(ctx context.Context, findingID, status string) (*Finding, error) {
+	switch status {
+	case "New", "Acknowledged", "Snoozed", "Resolved":
+	default:
+		return nil, fmt.Errorf("invalid finding status %q", status)
+	}
+	all, err := s.repo.FindAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		d := &all[i]
+		for j := range d.Findings {
+			if d.Findings[j].ID != findingID {
+				continue
+			}
+			d.Findings[j].Status = status
+			entry := HistoryEntry{
+				Date:   nowDate(),
+				Type:   "finding",
+				Label:  "Finding " + strings.ToLower(status),
+				Detail: d.Findings[j].Title,
+			}
+			d.History = append(d.History, entry)
+			if err := s.repo.SetFindings(ctx, d.ID, d.Findings); err != nil {
+				return nil, err
+			}
+			if err := s.repo.AppendHistory(ctx, d.ID, entry); err != nil {
+				return nil, err
+			}
+			util.Info("finding status updated", "finding", findingID, "status", status, "decision", d.ID)
+			return &d.Findings[j], nil
+		}
+	}
+	return nil, ErrFindingNotFound
 }

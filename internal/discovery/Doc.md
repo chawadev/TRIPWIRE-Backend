@@ -218,6 +218,61 @@ refreshed, Confirmed/Dismissed are left alone) and official decisions. See
 | `502`  | Jira or Gemini call failed |
 | `503`  | `GEMINI_API_KEY` missing |
 
+## `POST /api/v1/discovery/sync-evidence`
+
+**Production sync path.** A Forge resolver collects issues + comments from
+the customer's Jira via `asApp()` and submits them here; the backend runs
+the *same* incremental diff → Gemini → validate → dedup → persist pipeline
+under the request's tenant. Tenant identity comes from the authenticated
+request context (see `internal/tenants/Doc.md`), never from the payload.
+
+### Request body
+
+```json
+{
+  "projectKey": "NXP",
+  "limit": 25,
+  "issues": [
+    {
+      "key": "NXP-1",
+      "id": "10007",
+      "summary": "Checkout rebuild",
+      "description": "...plain text (ADF already flattened by the resolver)...",
+      "type": "Task",
+      "status": "In Progress",
+      "updated": "2026-12-17T10:00:00.000+0000",
+      "comments": [
+        { "id": "10001", "author": "Amara Osei", "body": "We decided to ...",
+          "created": "...", "updated": "..." }
+      ]
+    }
+  ]
+}
+```
+
+`issues` is required and must be non-empty. `limit` defaults to 25, max 50.
+`projectKey` is recorded on the tenant record as its sync selection.
+
+### Response `200 OK`
+
+Identical `SyncResult` shape to `/integrations/jira/sync`.
+
+### Errors
+
+| Status | When |
+|--------|------|
+| `400` | Missing/empty `issues`, malformed body |
+| `401/403` | Tenant auth failed / installation uninstalled |
+| `502` | `{"error":"discovery sync failed"}` — Gemini failure |
+| `503` | `{"error":"gemini api key not configured"}` |
+
+## Tenant scoping
+
+All candidate reads/writes and `synced_issues` state are filtered by the
+tenant resolved from request context. Two installations can hold the same
+Jira issue keys (`NXP-1`) without collision — the `synced_issues` unique
+index is compound `{tenantId, key}`.
+
 ## Validation rules (what gets rejected)
 
 A candidate is dropped (`rejected++`) when:
