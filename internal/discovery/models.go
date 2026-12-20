@@ -3,7 +3,11 @@
 // review before they become registered decisions.
 package discovery
 
-import "time"
+import (
+	"time"
+
+	"tripwireserver/internal/monitor"
+)
 
 // EvidenceItem pinpoints the exact Jira text that proves a candidate is a
 // real decision — the traceability chain back to the source of truth.
@@ -33,6 +37,10 @@ type Candidate struct {
 	// DecisionID links to the official decision created when a candidate is
 	// confirmed — the traceability chain candidate → decision.
 	DecisionID string `json:"decisionId,omitempty" bson:"decisionId,omitempty"`
+	// ConflictNote flags a candidate the dedup adjudicator believes may
+	// contradict another record — kept separate for human review instead of
+	// being silently merged. Empty in the normal case.
+	ConflictNote string `json:"conflictNote,omitempty" bson:"conflictNote,omitempty"`
 }
 
 // UpdateCandidateRequest is the PATCH /api/v1/discovery/:id body. Every field
@@ -85,4 +93,7 @@ type SyncedIssue struct {
 	// include only new or edited comments in the evidence bundle.
 	CommentStates map[string]string `bson:"commentStates" json:"commentStates"`
 	LastSyncedAt  time.Time         `bson:"lastSyncedAt" json:"lastSyncedAt"`
+	// Snapshot is the latest known issue state (status, type, comments) kept
+	// for the tripwire evaluator — the scheduler never calls Jira itself.
+	Snapshot *monitor.IssueSnapshot `bson:"snapshot,omitempty" json:"snapshot,omitempty"`
 }

@@ -3,6 +3,7 @@ package util
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"runtime"
@@ -66,6 +67,10 @@ func log(level slog.Level, msg string, args ...any) {
 	// the recorded frame is the actual caller.
 	runtime.Callers(3, pcs[:])
 
+	if Logger == nil {
+		// Init() hasn't run (tests, early startup) — discard rather than panic.
+		Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	r := slog.NewRecord(time.Now(), level, msg, pcs[0])
 	r.Add(args...)
 	_ = Logger.Handler().Handle(context.Background(), r)

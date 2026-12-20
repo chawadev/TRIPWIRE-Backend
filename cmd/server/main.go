@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -27,7 +29,10 @@ import (
 	"tripwireserver/internal/findings"
 	"tripwireserver/internal/integrations/gemini"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/jobs"
 	"tripwireserver/internal/middleware"
+	"tripwireserver/internal/monitor"
+	"tripwireserver/internal/notify"
 	"tripwireserver/internal/routes"
 	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/tripwires"
@@ -136,6 +141,96 @@ func main() {
 	tripwireSvc := tripwires.NewService(decisionSvc, geminiGen)
 	tripwireHandler := tripwires.NewHandler(tripwireSvc)
 
+	// --- Monitor domain (evaluation engine + scheduler + alerts) ---
+	// One central scheduler evaluates stored evidence every 5 minutes across
+	// all tenants; the same engine backs the manual evaluate endpoint.
+	monitorStateRepo := monitor.NewStateRepository(db)
+	if err := monitorStateRepo.EnsureIndexes(ctx); err != nil {
+		util.Warn("failed to ensure monitor state indexes", "error", err)
+	}
+	// Durable notification queue: monitor enqueues jobs (never blocks on
+	// SMTP); the worker below drains them with retries.
+	jobRepo := notify.NewJobRepository(db)
+	if err := jobRepo.EnsureIndexes(ctx); err != nil {
+		util.Warn("failed to ensure notification job indexes", "error", err)
+	}
+	queueNotifier := notify.NewQueueNotifier(jobRepo)
+
+	// Direct SMTP mailer — used ONLY by the delivery worker. nil when SMTP
+	// isn't configured; queued jobs then wait as pending, not lost.
+	var smtpMailer *notify.Mailer
+	if m := notify.New(notify.LoadConfig()); m != nil {
+		smtpMailer = m
+		util.Info("email notifications enabled", "host", notify.LoadConfig().Host)
+	} else {
+		util.Warn("smtp not configured; alert emails will queue until configured")
+	}
+	notifyCfg := notify.LoadConfig()
+	var workerSender notify.Sender
+	if smtpMailer != nil {
+		workerSender = smtpMailer
+	}
+	notifyWorker := notify.NewWorker(jobRepo, workerSender, notifyCfg)
+	notifyHandler := notify.NewHandler(jobRepo)
+
+	monitorSvc := monitor.NewService(decisionRepo, monitorStateRepo, discoveryRepo, geminiGen, queueNotifier, tenantRepo)
+	monitorHandler := monitor.NewHandler(monitorSvc)
+
+	// Job status store: lets the frontend poll real progress of the
+	// background pipelines (evidence sync, post-confirm generation,
+	// tripwire evaluation) via GET /api/v1/jobs/status.
+	jobStore := jobs.NewStore()
+	jobsHandler := jobs.NewHandler(jobStore)
+	discoverySvc.SetJobStore(jobStore)
+
+	// Event-driven path: fresh Jira evidence triggers evaluation for the
+	// tenant that just synced (in addition to the 5-minute reconciliation).
+	discoverySvc.SetPostSyncHook(func(hctx context.Context) {
+		tid := tenants.FromContext(hctx)
+		if tid == "" {
+			return
+		}
+		job := jobStore.Begin(tid, "evaluation")
+		job.Stage("Evaluating tripwires", "Checking stored evidence against active tripwires")
+		if _, err := monitorSvc.EvaluateTenant(hctx, tid); err != nil {
+			job.Finish(err, "")
+			util.Warn("post-sync evaluation failed", "tenant", tid, "error", err)
+			return
+		}
+		job.Finish(nil, "")
+	})
+
+	// Auto-pipeline: confirming a discovery candidate immediately generates
+	// tripwires for the new decision, then evaluates the tenant's tripwires
+	// so violations surface (and email) without a manual click.
+	discoverySvc.SetPostConfirmHook(func(cctx context.Context, decisionID, tenantID string) {
+		if tenantID == "" {
+			tenantID = tenants.FromContext(cctx)
+		}
+		if tenantID == "" || decisionID == "" {
+			return
+		}
+		job := jobStore.Begin(tenantID, "decision-setup")
+		job.Stage("Generating tripwires", "Analyzing the decision's assumptions for monitorable conditions")
+		tws, err := tripwireSvc.Generate(cctx, decisionID)
+		switch {
+		case errors.Is(err, tripwires.ErrNothingToMonitor):
+			job.Finish(nil, "No monitorable assumptions — add a tripwire manually from the decision page.")
+			return
+		case err != nil:
+			job.Finish(err, "")
+			util.Warn("post-confirm tripwire generation failed", "decision", decisionID, "error", err)
+			return
+		}
+		job.Stage("Tripwires generated", fmt.Sprintf("%d active — evaluating against latest evidence", len(tws)))
+		if _, err := monitorSvc.EvaluateTenant(cctx, tenantID); err != nil {
+			job.Finish(err, "")
+			util.Warn("post-confirm evaluation failed", "tenant", tenantID, "error", err)
+			return
+		}
+		job.Finish(nil, "")
+	})
+
 	// --- HTTP server ---
 	if cfg.LogLevel != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -151,9 +246,19 @@ func main() {
 		Jira:      jiraHandler,
 		Discovery: discoveryHandler,
 		Tripwires: tripwireHandler,
+		Monitor:   monitorHandler,
+		Notify:    notifyHandler,
+		Jobs:      jobsHandler,
 		Tenants:   tenantHandler,
 		Findings:  findings.NewHandler(decisionSvc),
 	})
+
+	// Central evaluation scheduler — one ticker for the whole deployment.
+	schedCtx, schedCancel := context.WithCancel(context.Background())
+	defer schedCancel()
+	go monitorSvc.RunScheduler(schedCtx, 5*time.Minute)
+	// Email delivery worker — drains notification_jobs every 30s.
+	go notifyWorker.Run(schedCtx, 30*time.Second)
 
 	srv := &http.Server{
 		Addr:              cfg.Port,
@@ -175,6 +280,7 @@ func main() {
 	<-quit
 
 	util.Info("shutting down server")
+	schedCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -29,10 +29,14 @@ type Tenant struct {
 	SiteName       string `bson:"siteName" json:"siteName"`
 	Status         string `bson:"status" json:"status"` // active | uninstalled
 	// ProjectKey is the Jira project the tenant selected for discovery sync.
-	ProjectKey string    `bson:"projectKey" json:"projectKey"`
-	CreatedAt  time.Time `bson:"createdAt" json:"createdAt"`
-	UpdatedAt  time.Time `bson:"updatedAt" json:"updatedAt"`
-	LastSeenAt time.Time `bson:"lastSeenAt" json:"lastSeenAt"`
+	ProjectKey string `bson:"projectKey" json:"projectKey"`
+	// NotifyEmail is where tripwire alerts are sent ("" = no email).
+	NotifyEmail string `bson:"notifyEmail,omitempty" json:"notifyEmail,omitempty"`
+	// NotifyResolved controls whether resolution emails are sent.
+	NotifyResolved bool      `bson:"notifyResolved" json:"notifyResolved"`
+	CreatedAt      time.Time `bson:"createdAt" json:"createdAt"`
+	UpdatedAt      time.Time `bson:"updatedAt" json:"updatedAt"`
+	LastSeenAt     time.Time `bson:"lastSeenAt" json:"lastSeenAt"`
 }
 
 // contextKey is the private type used to stash the tenant id on requests.

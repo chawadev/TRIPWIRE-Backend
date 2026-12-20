@@ -12,6 +12,9 @@ import (
 	"tripwireserver/internal/discovery"
 	"tripwireserver/internal/findings"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/jobs"
+	"tripwireserver/internal/monitor"
+	"tripwireserver/internal/notify"
 	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/tripwires"
 )
@@ -36,6 +39,14 @@ type Deps struct {
 	// Findings is nil only if the decisions service is missing — findings
 	// are embedded on decision documents.
 	Findings *findings.Handler
+	// Monitor adds POST /tripwires/evaluate — manual evaluation sharing the
+	// scheduler's engine. Nil only if the monitor couldn't be constructed.
+	Monitor *monitor.Handler
+	// Notify exposes notification-queue admin endpoints (list + retry).
+	Notify *notify.Handler
+	// Jobs exposes GET /jobs/status — live progress of background pipelines
+	// (sync, post-confirm generation, evaluation) for the frontend banner.
+	Jobs *jobs.Handler
 }
 
 // Register wires all routes onto the engine. Middleware is applied by the
@@ -62,6 +73,18 @@ func Register(r *gin.Engine, deps Deps) {
 	}
 	if deps.Tenants != nil {
 		tenants.RegisterRoutes(v1.Group("/tenants"), deps.Tenants)
+	}
+	if deps.Monitor != nil {
+		monitor.RegisterRoutes(v1.Group("/tripwires"), deps.Monitor)
+		// Decision-scoped evaluation — same engine, one decision. Used by
+		// the MCP evaluate_decision tool; also handy for the UI later.
+		v1.POST("/decisions/:id/evaluate", deps.Monitor.EvaluateDecision)
+	}
+	if deps.Notify != nil {
+		notify.RegisterRoutes(v1.Group("/notifications"), deps.Notify)
+	}
+	if deps.Jobs != nil {
+		v1.GET("/jobs/status", deps.Jobs.Status)
 	}
 
 	// Third-party integrations. Jira routes only exist when credentials

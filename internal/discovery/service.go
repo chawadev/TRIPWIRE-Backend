@@ -11,14 +11,18 @@ import (
 
 	"tripwireserver/internal/decisions"
 	"tripwireserver/internal/integrations/jira"
+	"tripwireserver/internal/jobs"
+	"tripwireserver/internal/monitor"
 	"tripwireserver/internal/tenants"
 	"tripwireserver/internal/util"
 )
 
 const (
-	defaultSyncLimit = 25
-	maxSyncLimit     = 50
-	maxEvidenceChars = 60000 // keep the prompt within a sane size
+	defaultSyncLimit        = 25
+	maxSyncLimit            = 50
+	maxEvidenceChars        = 60000 // keep the prompt within a sane size
+	maxSnapshotComments     = 20    // most recent comments kept per issue snapshot
+	maxSnapshotCommentChars = 600   // per-comment body cap in snapshots
 )
 
 // Generator is the slice of the Gemini client the sync pipeline needs.
@@ -36,6 +40,15 @@ type Service struct {
 	decisions  *decisions.Service  // for dedup + creating decisions on confirm
 	tenants    *tenants.Repository // for recording the tenant's project choice
 	projectKey string
+	// postSync, when set, runs after evidence is persisted — the monitor
+	// uses it to trigger event-driven tripwire evaluation on fresh data.
+	postSync func(ctx context.Context)
+	// postConfirm, when set, runs after a candidate is confirmed into a
+	// decision — used to auto-generate tripwires and evaluate them.
+	postConfirm func(ctx context.Context, decisionID, tenantID string)
+	// jobs, when set, records pipeline progress for the frontend status
+	// banner during sync-evidence runs.
+	jobs *jobs.Store
 }
 
 // NewService constructs the service. gemini may be nil — Sync then returns
@@ -44,6 +57,41 @@ type Service struct {
 // be nil — the selected project key simply isn't persisted on the tenant.
 func NewService(repo *Repository, jiraSvc *jira.Service, geminiClient Generator, decisionsSvc *decisions.Service, tenantsRepo *tenants.Repository, projectKey string) *Service {
 	return &Service{repo: repo, jira: jiraSvc, gemini: geminiClient, decisions: decisionsSvc, tenants: tenantsRepo, projectKey: projectKey}
+}
+
+// SetPostSyncHook registers a callback invoked (async, detached context)
+// after each successful evidence sync. Used to trigger tripwire evaluation.
+func (s *Service) SetPostSyncHook(fn func(ctx context.Context)) {
+	s.postSync = fn
+}
+
+// SetPostConfirmHook registers a callback invoked (async, detached context)
+// after a candidate is confirmed into a decision. Used to auto-generate
+// tripwires for the new decision and evaluate the tenant's tripwires.
+func (s *Service) SetPostConfirmHook(fn func(ctx context.Context, decisionID, tenantID string)) {
+	s.postConfirm = fn
+}
+
+// SetJobStore enables progress reporting for the sync pipeline.
+func (s *Service) SetJobStore(store *jobs.Store) {
+	s.jobs = store
+}
+
+// triggerPostConfirm fires the hook without blocking the confirm response.
+func (s *Service) triggerPostConfirm(ctx context.Context, decisionID string) {
+	if s.postConfirm == nil {
+		return
+	}
+	tenantID := tenants.FromContext(ctx)
+	go s.postConfirm(context.WithoutCancel(ctx), decisionID, tenantID)
+}
+
+// triggerPostSync fires the hook without blocking the sync response.
+func (s *Service) triggerPostSync(ctx context.Context) {
+	if s.postSync == nil {
+		return
+	}
+	go s.postSync(context.WithoutCancel(ctx))
 }
 
 // ErrGeminiNotConfigured is returned when sync is attempted without a Gemini key.
@@ -141,6 +189,9 @@ func (s *Service) SetStatus(ctx context.Context, id, status string) (*Candidate,
 	}
 	c.Status = status
 	c.DecisionID = decisionID
+	if status == "Confirmed" && decisionID != "" {
+		s.triggerPostConfirm(ctx, decisionID)
+	}
 	return c, nil
 }
 
@@ -259,13 +310,13 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (*SyncResult, error
 			// Comments stay nil — fetched lazily only for changed issues.
 		}
 	}
-	return s.syncIssues(ctx, converted, req.Limit)
+	return s.syncIssues(ctx, converted, req.Limit, nil)
 }
 
 // SyncEvidence runs the production pipeline: the Forge resolver already
 // fetched issues + comments via asApp(), so this skips Jira entirely and
 // goes straight to incremental diff → Gemini → validate → dedup → persist.
-func (s *Service) SyncEvidence(ctx context.Context, req SyncEvidenceRequest) (*SyncResult, error) {
+func (s *Service) SyncEvidence(ctx context.Context, req SyncEvidenceRequest) (res *SyncResult, err error) {
 	// Remember the tenant's project choice so the selection survives reloads.
 	if s.tenants != nil && req.ProjectKey != "" {
 		if tid, err := tenants.Require(ctx); err == nil {
@@ -277,7 +328,15 @@ func (s *Service) SyncEvidence(ctx context.Context, req SyncEvidenceRequest) (*S
 	if len(req.Issues) == 0 {
 		return &SyncResult{}, nil
 	}
-	return s.syncIssues(ctx, req.Issues, req.Limit)
+
+	// Report pipeline progress so the frontend can show real backend stages.
+	var job *jobs.Job
+	if tid, terr := tenants.Require(ctx); terr == nil && s.jobs != nil {
+		job = s.jobs.Begin(tid, "sync")
+		job.Stage("Receiving Jira evidence", fmt.Sprintf("%d issues submitted", len(req.Issues)))
+		defer func() { job.Finish(err, "") }()
+	}
+	return s.syncIssues(ctx, req.Issues, req.Limit, job.Stage)
 }
 
 // syncIssues is the shared incremental pipeline. issues carry whatever
@@ -293,9 +352,14 @@ func (s *Service) SyncEvidence(ctx context.Context, req SyncEvidenceRequest) (*S
 //  5. Deduplicate against existing candidates and official decisions, then
 //     insert new candidates / refresh matching Pending ones.
 //  6. Record the new Jira state so the next sync can skip unchanged issues.
-func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit int) (*SyncResult, error) {
+func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit int, progress func(stage, detail string)) (*SyncResult, error) {
 	if s.gemini == nil {
 		return nil, ErrGeminiNotConfigured
+	}
+	stage := func(label, detail string) {
+		if progress != nil {
+			progress(label, detail)
+		}
 	}
 
 	result := &SyncResult{}
@@ -320,6 +384,7 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 	if err != nil {
 		return nil, fmt.Errorf("loading synced issue state: %w", err)
 	}
+	stage("Checking synced state", fmt.Sprintf("%d issues received", len(issues)))
 
 	// --- 2. Collect evidence only for new/changed issues ------------------
 	var evidence strings.Builder
@@ -378,12 +443,39 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 			fmt.Fprintf(&evidence, "[comment id=%s, %s by %s]: %s\n", c.ID, c.Created, c.Author, c.Body)
 		}
 
+		// Persist a compact snapshot for the evaluator: status/type/summary
+		// plus the most recent comments (truncated). This is what lets the
+		// scheduler detect blocked/stalled/contradicted conditions without
+		// calling Jira.
+		snapComments := make([]monitor.SnapshotComment, 0, len(comments))
+		start := 0
+		if len(comments) > maxSnapshotComments {
+			start = len(comments) - maxSnapshotComments
+		}
+		for _, c := range comments[start:] {
+			body := c.Body
+			if len(body) > maxSnapshotCommentChars {
+				body = body[:maxSnapshotCommentChars] + "…"
+			}
+			snapComments = append(snapComments, monitor.SnapshotComment{
+				ID: c.ID, Author: c.Author, Created: c.Created, Body: body,
+			})
+		}
+
 		processed = append(processed, SyncedIssue{
 			IssueID:       issue.ID,
 			Key:           issue.Key,
 			Updated:       issue.Updated,
 			CommentStates: states,
 			LastSyncedAt:  time.Now().UTC(),
+			Snapshot: &monitor.IssueSnapshot{
+				Key:      issue.Key,
+				Status:   issue.Status,
+				Type:     issue.Type,
+				Summary:  issue.Summary,
+				Updated:  issue.Updated,
+				Comments: snapComments,
+			},
 		})
 
 		if evidence.Len() > maxEvidenceChars {
@@ -399,8 +491,10 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 		util.Info("sync: no evidence collected", "issues", result.IssuesScanned)
 		return result, nil
 	}
+	stage("Collecting changed evidence", fmt.Sprintf("%d issues changed since last sync", len(processed)))
 
 	// --- 3. Ask Gemini ----------------------------------------------------
+	stage("Extracting decisions with Gemini", "Reading issues and comments for decision signals")
 	prompt := buildPrompt(evidence.String())
 	raw, err := s.gemini.Generate(ctx, prompt)
 	if err != nil {
@@ -413,6 +507,7 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 		return nil, fmt.Errorf("parsing gemini output: %w", err)
 	}
 	result.CandidatesFound = len(candidates)
+	stage("Validating evidence quotes", fmt.Sprintf("%d candidates extracted", len(candidates)))
 
 	validated := make([]Candidate, 0, len(candidates))
 	evidenceNorm := normalizeForMatch(evidence.String())
@@ -463,77 +558,118 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 		})
 	}
 
-	// --- 5. Deduplicate against existing candidates and decisions ---------
+	// --- 5. Semantic deduplication ----------------------------------------
+	// Everything below is tenant-scoped by construction: repo.FindAll and
+	// decisions.List both filter on the request's tenant, so candidates or
+	// decisions from other installations can never be compared or merged.
 	existing, err := s.repo.FindAll(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading existing candidates: %w", err)
 	}
-	byStatement := make(map[string]Candidate, len(existing))
-	var existingNorms []string // for containment matching (wording drifts between runs)
-	for _, c := range existing {
-		ns := normalizeForMatch(c.Statement)
-		byStatement[ns] = c
-		existingNorms = append(existingNorms, ns)
+	existingProfiles := make([]textProfile, len(existing))
+	for i, c := range existing {
+		existingProfiles[i] = profileOf(c.Statement)
 	}
 
-	var decisionTexts []string
+	// Confirmed decisions are dedup targets too — new evidence attaches to
+	// the registered decision instead of spawning another candidate.
+	var decisionTargets []decisionTarget
 	if s.decisions != nil {
-		dl, err := s.decisions.List(ctx)
-		if err != nil {
+		if dl, err := s.decisions.List(ctx); err != nil {
 			util.Warn("sync: failed to load decisions for dedup", "error", err)
 		} else {
 			for _, d := range dl {
-				decisionTexts = append(decisionTexts, normalizeForMatch(d.Title), normalizeForMatch(d.WhatDecided))
+				decisionTargets = append(decisionTargets, decisionTarget{
+					d:       d,
+					profile: profileOf(d.Title + " " + d.WhatDecided),
+					norms:   []string{normalizeForMatch(d.Title), normalizeForMatch(d.WhatDecided)},
+				})
 			}
 		}
 	}
+	decisionProfiles := make([]textProfile, len(decisionTargets))
+	for i, dt := range decisionTargets {
+		decisionProfiles[i] = dt.profile
+	}
 
-	// --- 6. Persist: insert new, refresh matching Pending, skip the rest ---
-	toInsert := make([]Candidate, 0, len(validated))
-	for _, c := range validated {
-		ns := normalizeForMatch(c.Statement)
+	adj := newAdjudicator(s.gemini)
 
-		dup, ok := byStatement[ns]
-		if !ok {
-			// Wording drifts between Gemini runs — fall back to containment
-			// matching so rephrased duplicates still collapse onto one record.
-			for i, ens := range existingNorms {
-				if len(ens) >= 15 && (strings.Contains(ns, ens) || strings.Contains(ens, ns)) {
-					dup = existing[i]
-					ok = true
-					break
-				}
-			}
-		}
-		if ok {
-			// Already a candidate. Refresh it only while it's still Pending —
-			// Confirmed/Dismissed candidates are human decisions we don't touch.
-			if dup.Status == "Pending" {
-				c.ID = dup.ID
-				if err := s.repo.UpdateCandidate(ctx, dup.ID, c); err != nil {
-					util.Warn("sync: failed to update candidate", "id", dup.ID, "error", err)
-				} else {
-					result.CandidatesUpdate++
-				}
+	// absorbIntoExisting merges c into an existing candidate record and
+	// persists the merge when the record is still Pending. Confirmed
+	// candidates forward their evidence to the decision they became;
+	// Dismissed/terminal ones are simply counted as duplicates.
+	absorbIntoExisting := func(idx int, c Candidate) {
+		ec := &existing[idx]
+		switch {
+		case ec.Status == "Pending":
+			mergeCandidate(ec, c)
+			if err := s.repo.UpdateCandidate(ctx, ec.ID, *ec); err != nil {
+				util.Warn("sync: failed to update candidate", "id", ec.ID, "error", err)
 			} else {
-				result.Duplicates++
+				result.CandidatesUpdate++
 			}
-			continue
-		}
-		if matchesAny(ns, decisionTexts) {
+		case ec.Status == "Confirmed" && ec.DecisionID != "" && s.decisions != nil:
+			if err := s.decisions.AppendEvidence(ctx, ec.DecisionID, candidateToLinks(c)); err != nil {
+				util.Warn("sync: failed to attach evidence to decision", "decision", ec.DecisionID, "error", err)
+			}
 			result.Duplicates++
-			continue
+		default:
+			result.Duplicates++
 		}
+	}
 
-		c.ID = "dc-" + primitive.NewObjectID().Hex()
-		toInsert = append(toInsert, c)
-		byStatement[ns] = c // dedupe within the same batch too
+	// attachToDecision adds the candidate's evidence links to a confirmed
+	// decision — the approved decision itself is never modified.
+	attachToDecision := func(dt decisionTarget, c Candidate) {
+		if s.decisions == nil {
+			result.Duplicates++
+			return
+		}
+		if err := s.decisions.AppendEvidence(ctx, dt.d.ID, candidateToLinks(c)); err != nil {
+			util.Warn("sync: failed to attach evidence to decision", "decision", dt.d.ID, "error", err)
+		}
+		result.Duplicates++
+	}
+
+	stage("Deduplicating against known decisions", fmt.Sprintf("%d candidates to classify", len(validated)))
+
+	// --- 6. Persist: classify each validated candidate, then write -------
+	toInsert := make([]Candidate, 0, len(validated))
+	for i := range validated {
+		c := &validated[i]
+		plan := classifyCandidate(ctx, adj, c, existing, existingProfiles,
+			toInsert, decisionTargets, decisionProfiles)
+
+		switch plan.kind {
+		case planMergeCandidate:
+			absorbIntoExisting(plan.candIdx, *c)
+		case planMergeBatch:
+			mergeCandidate(&toInsert[plan.candIdx], *c)
+			result.Duplicates++
+		case planAttachDecision:
+			attachToDecision(decisionTargets[plan.decIdx], *c)
+		case planConflictDecision:
+			// Contradicting candidate: save it for human review AND attach
+			// its evidence to the conflicting decision so monitoring sees it.
+			c.ID = "dc-" + primitive.NewObjectID().Hex()
+			toInsert = append(toInsert, *c)
+			if s.decisions != nil {
+				dt := decisionTargets[plan.decIdx]
+				if err := s.decisions.AppendEvidence(ctx, dt.d.ID, candidateToLinks(*c)); err != nil {
+					util.Warn("sync: failed to attach conflicting evidence to decision", "decision", dt.d.ID, "error", err)
+				}
+			}
+		case planInsert:
+			c.ID = "dc-" + primitive.NewObjectID().Hex()
+			toInsert = append(toInsert, *c)
+		}
 	}
 
 	if err := s.repo.InsertMany(ctx, toInsert); err != nil {
 		return nil, fmt.Errorf("saving candidates: %w", err)
 	}
 	result.CandidatesSaved = len(toInsert)
+	stage("Saving candidates", fmt.Sprintf("%d new or updated", result.CandidatesSaved+result.CandidatesUpdate))
 
 	// Record the new Jira state so the next sync skips unchanged issues.
 	if err := s.repo.UpsertSyncedIssues(ctx, processed); err != nil {
@@ -550,6 +686,9 @@ func (s *Service) syncIssues(ctx context.Context, issues []EvidenceIssue, limit 
 		"duplicates", result.Duplicates,
 		"rejected", result.Rejected,
 	)
+	// Fresh evidence just landed — let the monitor re-evaluate this tenant's
+	// tripwires against it (event-driven path; the scheduler reconciles too).
+	s.triggerPostSync(ctx)
 	return result, nil
 }
 

@@ -8,5 +8,6 @@ import "github.com/gin-gonic/gin"
 func RegisterRoutes(rg *gin.RouterGroup, h *Handler) {
 	rg.GET("/current", h.Current)
 	rg.POST("/project", h.SelectProject)
+	rg.PATCH("/notify", h.UpdateNotify)
 	rg.POST("/uninstall", h.Uninstall)
 }

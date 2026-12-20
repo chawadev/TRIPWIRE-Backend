@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 
@@ -39,6 +41,11 @@ func NewService(decisionsSvc *decisions.Service, geminiClient Generator) *Servic
 // Gemini API key.
 var ErrGeminiNotConfigured = fmt.Errorf("gemini api key not configured")
 
+// ErrNothingToMonitor is returned when Gemini legitimately finds no
+// monitorable conditions in the decision's assumptions — an empty result,
+// not a failure.
+var ErrNothingToMonitor = fmt.Errorf("no monitorable assumptions found for this decision")
+
 // Generate produces tripwires for a decision that doesn't have any yet.
 // Idempotent: if the decision already has tripwires they're returned as-is —
 // regeneration is a deliberate future feature, not implicit behaviour.
@@ -58,14 +65,34 @@ func (s *Service) Generate(ctx context.Context, decisionID string) ([]decisions.
 		return nil, fmt.Errorf("decision has no assumptions to monitor")
 	}
 
-	raw, err := s.gemini.Generate(ctx, buildPrompt(d))
-	if err != nil {
-		return nil, fmt.Errorf("gemini generation failed: %w", err)
+	prompt := buildPrompt(d)
+	var suggestions []aiSuggestion
+	var lastRaw string
+	for attempt := 1; attempt <= 2; attempt++ {
+		raw, err := s.gemini.Generate(ctx, prompt)
+		if err != nil {
+			return nil, fmt.Errorf("gemini generation failed: %w", err)
+		}
+		lastRaw = raw
+		suggestions, err = parseSuggestions(raw)
+		if err == nil && len(suggestions) > 0 {
+			break
+		}
+		if attempt == 1 {
+			util.Warn("gemini returned no usable suggestions, retrying",
+				"decision", d.Reference, "parse_err", err)
+		}
 	}
-
-	suggestions, err := parseSuggestions(raw)
-	if err != nil {
-		return nil, fmt.Errorf("parsing gemini output: %w", err)
+	if len(suggestions) == 0 {
+		snippet := lastRaw
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		util.Warn("gemini produced no suggestions", "decision", d.Reference, "raw", snippet)
+		if strings.Contains(lastRaw, "[]") {
+			return nil, ErrNothingToMonitor
+		}
+		return nil, fmt.Errorf("gemini produced no valid tripwires")
 	}
 
 	tripwires := make([]decisions.Tripwire, 0, len(suggestions))
@@ -90,7 +117,7 @@ func (s *Service) Generate(ctx context.Context, decisionID string) ([]decisions.
 			Assumption:       strings.TrimSpace(sug.Assumption),
 			ConditionType:    sug.ConditionType,
 			ConditionSummary: strings.TrimSpace(sug.ConditionSummary),
-			Deadline:         strings.TrimSpace(sug.Deadline),
+			Deadline:         groundedDeadline(sanitizeDeadline(sug.Deadline), d),
 			EvaluationMethod: evalMethod(sug.EvaluationMethod),
 			DataSource:       sug.DataSource,
 			EvaluationScope:  scope(sug),
@@ -105,7 +132,7 @@ func (s *Service) Generate(ctx context.Context, decisionID string) ([]decisions.
 	}
 
 	if len(tripwires) == 0 {
-		return nil, fmt.Errorf("gemini produced no valid tripwires")
+		return nil, ErrNothingToMonitor
 	}
 
 	if err := s.decisions.SetTripwires(ctx, d.ID, tripwires); err != nil {
@@ -113,6 +140,202 @@ func (s *Service) Generate(ctx context.Context, decisionID string) ([]decisions.
 	}
 	util.Info("tripwires generated", "decision", d.Reference, "count", len(tripwires))
 	return tripwires, nil
+}
+
+// groundedDeadline enforces "never invent a date" deterministically: a
+// deadline survives only when the SAME calendar date is attested somewhere
+// in the decision's own data (title, rationale, assumptions, evidence,
+// review dates). Gemini frequently emits plausible-looking hallucinated
+// dates — format validation alone can't catch those, so we check the date
+// actually appears in the source material. Unattested dates are dropped;
+// the tripwire itself is kept.
+func groundedDeadline(deadline string, d *decisions.Decision) string {
+	if deadline == "" {
+		return ""
+	}
+	if !deadlineAttested(deadline, d) {
+		util.Warn("tripwire deadline dropped: date not present in decision data",
+			"deadline", deadline, "decision", d.Reference)
+		return ""
+	}
+	return deadline
+}
+
+// dateRe finds ISO dates in free text.
+var dateRe = regexp.MustCompile(`\b(20\d{2})-(\d{2})-(\d{2})\b`)
+
+// monthDateRe finds "November 1, 2024" / "1 November 2024" style dates.
+var monthDateRe = regexp.MustCompile(`(?i)\b(?:(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})|(\d{1,2})(?:st|nd|rd|th)?\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s*,?\s*(20\d{2}))\b`)
+
+var monthIndex = map[string]int{
+	"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+	"july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+// attestedDates extracts every calendar date mentioned in the decision's
+// text fields, normalised to YYYY-MM-DD.
+func attestedDates(d *decisions.Decision) map[string]bool {
+	out := map[string]bool{}
+	add := func(text string) {
+		for _, m := range dateRe.FindAllStringSubmatch(text, -1) {
+			out[m[1]+"-"+m[2]+"-"+m[3]] = true
+		}
+		for _, m := range monthDateRe.FindAllStringSubmatch(text, -1) {
+			var monthName, day, year string
+			if m[1] != "" {
+				monthName, day, year = m[1], m[2], m[3]
+			} else {
+				day, monthName, year = m[4], m[5], m[6]
+			}
+			mi := monthIndex[strings.ToLower(monthName)]
+			if mi == 0 {
+				continue
+			}
+			out[fmt.Sprintf("%s-%02d-%02d", year, mi, atoi(day))] = true
+		}
+	}
+
+	add(d.Title)
+	add(d.WhatDecided)
+	add(d.WhyDecided)
+	add(d.NextReview)
+	add(d.LastReviewed)
+	for _, a := range d.Assumptions {
+		add(a.Statement)
+		add(a.Description)
+	}
+	for _, e := range d.Evidence {
+		add(e.Label)
+		add(e.Detail)
+	}
+	for _, r := range d.Rejected {
+		add(r.Option)
+		add(r.Reason)
+	}
+	return out
+}
+
+func atoi(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+func deadlineAttested(deadline string, d *decisions.Decision) bool {
+	return attestedDates(d)[deadline]
+}
+
+// sanitizeDeadline guarantees a deadline is never silently invented: only a
+// strict YYYY-MM-DD calendar date survives. Anything else — hallucinated
+// dates in other formats, threshold prose like "> 5%", empty strings — is
+// dropped. Threshold-style conditions belong in ConditionSummary.
+func sanitizeDeadline(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if _, err := time.Parse("2006-01-02", raw); err != nil {
+		util.Warn("tripwire deadline rejected: not a YYYY-MM-DD date", "value", raw)
+		return ""
+	}
+	return raw
+}
+
+// CreateTripwireRequest is the POST /api/v1/tripwires body for manually
+// defined rules (the AI path uses /generate instead).
+type CreateTripwireRequest struct {
+	DecisionID       string `json:"decisionId" binding:"required"`
+	Name             string `json:"name" binding:"required"`
+	Description      string `json:"description"`
+	ConditionType    string `json:"conditionType"`
+	ConditionSummary string `json:"conditionSummary"`
+	Deadline         string `json:"deadline"`
+	DataSource       string `json:"dataSource"`
+	Assumption       string `json:"assumption"`
+}
+
+// Create persists a manually-defined tripwire on its parent decision.
+// Deadline-typed rules MUST carry a valid date — a deadline rule without a
+// deadline can never fire meaningfully, so we reject rather than store a
+// bogus one. Other types may omit it.
+func (s *Service) Create(ctx context.Context, req CreateTripwireRequest) (*decisions.Tripwire, error) {
+	d, err := s.decisions.Get(ctx, req.DecisionID)
+	if err != nil {
+		return nil, err
+	}
+	deadline := sanitizeDeadline(req.Deadline)
+	if req.Deadline != "" && deadline == "" {
+		return nil, fmt.Errorf("deadline must be a valid YYYY-MM-DD date")
+	}
+	if strings.EqualFold(req.ConditionType, "Deadline") && deadline == "" {
+		return nil, fmt.Errorf("deadline-type tripwires require a deadline (YYYY-MM-DD)")
+	}
+
+	tw := decisions.Tripwire{
+		ID:               "tw-" + primitive.NewObjectID().Hex(),
+		Name:             strings.TrimSpace(req.Name),
+		Description:      strings.TrimSpace(req.Description),
+		DecisionID:       d.ID,
+		DecisionTitle:    d.Title,
+		Assumption:       strings.TrimSpace(req.Assumption),
+		ConditionType:    req.ConditionType,
+		ConditionSummary: strings.TrimSpace(req.ConditionSummary),
+		Deadline:         deadline,
+		DataSource:       req.DataSource,
+		EvaluationScope:  evalScopeRequest(req.DataSource),
+		EvaluationMethod: "Scheduled",
+		LastChecked:      "Never",
+		LastResult:       "Awaiting first check",
+		Status:           "Monitoring",
+	}
+	if err := s.decisions.AddTripwire(ctx, d.ID, tw); err != nil {
+		return nil, fmt.Errorf("saving tripwire: %w", err)
+	}
+	util.Info("tripwire created", "decision", d.Reference, "tripwire", tw.Name)
+	return &tw, nil
+}
+
+// UpdateDeadlineRequest is the PATCH /api/v1/tripwires/:id body. Deadline is
+// a pointer so "" explicitly clears the date while an absent field is a no-op.
+type UpdateDeadlineRequest struct {
+	Deadline *string `json:"deadline"`
+}
+
+// UpdateDeadline corrects a stored tripwire deadline — e.g. clearing a date
+// Gemini invented before grounding checks existed. Pass "" to remove it.
+// Tripwires are embedded on decision docs, so we locate the parent decision,
+// mutate its embedded slice, and persist via SetTripwires.
+func (s *Service) UpdateDeadline(ctx context.Context, tripwireID string, deadline string) (*decisions.Tripwire, error) {
+	deadline = strings.TrimSpace(deadline)
+	if deadline != "" {
+		if _, err := time.Parse("2006-01-02", deadline); err != nil {
+			return nil, fmt.Errorf("deadline must be a valid YYYY-MM-DD date")
+		}
+	}
+
+	all, err := s.decisions.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		for j := range all[i].Tripwires {
+			if all[i].Tripwires[j].ID != tripwireID {
+				continue
+			}
+			all[i].Tripwires[j].Deadline = deadline
+			if err := s.decisions.SetTripwires(ctx, all[i].ID, all[i].Tripwires); err != nil {
+				return nil, fmt.Errorf("saving tripwire: %w", err)
+			}
+			util.Info("tripwire deadline updated", "tripwire", tripwireID, "deadline", deadline)
+			return &all[i].Tripwires[j], nil
+		}
+	}
+	return nil, decisions.ErrNotFound
 }
 
 // List returns every tripwire across all decisions, for the Tripwires page.
@@ -176,7 +399,7 @@ For each tripwire provide:
 - "assumption": the assumption statement it protects (copy it)
 - "conditionType": one of Deadline | Threshold | StatusChange | Keyword | Manual
 - "conditionSummary": the trigger condition in plain language (what would indicate risk)
-- "deadline": the date/threshold that triggers it, or "" if none (e.g. "2027-01-31", "> 5% failure rate")
+- "deadline": a specific calendar date (YYYY-MM-DD) ONLY when a real date for this condition appears in the decision data above and is relevant to what is monitored — otherwise "". NEVER invent, estimate or assume a date. Threshold conditions (e.g. "> 5% failure rate") belong in conditionSummary, not deadline.
 - "evaluationMethod": Scheduled | Event-driven
 - "dataSource": Jira | Confluence | GitHub | Manual — pick the most plausible evidence source
 - "evaluationScope": "Connected" if TRIPWIRE's connected sources (Jira issues/comments, Confluence pages, GitHub repos) contain evidence that can evaluate this tripwire; "External" if it requires metrics or signals from systems TRIPWIRE cannot access (e.g. payment failure rates, API latency, uptime, cost).
@@ -187,7 +410,7 @@ TRIPWIRE defines monitoring requirements; it does not collect external metrics i
 Respond with ONLY a JSON array, no markdown fences:
 [{"name":"...","description":"...","assumption":"...","conditionType":"Threshold","conditionSummary":"...","deadline":"...","evaluationMethod":"Scheduled","dataSource":"Jira","evaluationScope":"Connected","externalMetrics":""}]
 
-If no assumption qualifies, return [].
+If no assumption qualifies, return []. Only return [] when truly nothing can be monitored — a vague or early-stage assumption can still deserve a Keyword or Manual watch tripwire that flags when evidence appears or a human should review it. It's better to return one honest watch tripwire than none.
 
 === DECISION DATA START ===
 ` + b.String() + `=== DECISION DATA END ===`
@@ -229,22 +452,37 @@ func validSuggestion(s aiSuggestion) bool {
 	return true
 }
 
-// scope resolves the evaluation scope, defaulting sensibly when Gemini omits
-// it: Manual data sources imply external metrics; product sources imply
-// connected evidence.
-func scope(s aiSuggestion) string {
-	if s.EvaluationScope == "Connected" || s.EvaluationScope == "External" {
-		return s.EvaluationScope
-	}
-	return inferScope(s.DataSource)
+// connectedSource reports whether TRIPWIRE actually stores evidence for a
+// data source today. Only Jira (and Confluence, forward-looking) have
+// snapshots the evaluator can read — anything else can only ever be
+// External, no matter what the model claims.
+func connectedSource(dataSource string) bool {
+	return dataSource == "Jira" || dataSource == "Confluence"
 }
 
-func inferScope(dataSource string) string {
-	if dataSource == "Manual" {
-		return "External"
+// scope resolves the evaluation scope, defaulting sensibly when Gemini omits
+// it: Manual data sources imply external metrics; product sources imply
+// connected evidence. A "Connected" claim for a source we can't read is
+// downgraded to External — honest scope over optimistic labeling.
+func scope(s aiSuggestion) string {
+	if s.EvaluationScope == "Connected" || s.EvaluationScope == "External" {
+		if s.EvaluationScope == "Connected" && !connectedSource(s.DataSource) {
+			return "External"
+		}
+		return s.EvaluationScope
 	}
-	return "Connected"
+	return evalScopeRequest(s.DataSource)
 }
+
+// evalScopeRequest resolves scope for manually-created tripwires.
+func evalScopeRequest(dataSource string) string {
+	if connectedSource(dataSource) {
+		return "Connected"
+	}
+	return "External"
+}
+
+func inferScope(dataSource string) string { return evalScopeRequest(dataSource) }
 
 // evalMethod defaults anything unrecognised to Scheduled.
 func evalMethod(m string) string {

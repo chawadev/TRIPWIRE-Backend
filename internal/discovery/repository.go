@@ -8,6 +8,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
+	"tripwireserver/internal/monitor"
 	"tripwireserver/internal/tenants"
 )
 
@@ -233,4 +234,35 @@ func (r *Repository) UpsertSyncedIssues(ctx context.Context, issues []SyncedIssu
 		}
 	}
 	return nil
+}
+
+// Snapshots returns the stored issue snapshots for a tenant — the evidence
+// the monitor evaluates against. Explicit tenantID (not ctx scope) because
+// the scheduler runs outside request context.
+func (r *Repository) Snapshots(ctx context.Context, tenantID string) ([]monitor.IssueSnapshot, error) {
+	cursor, err := r.synced.Find(ctx,
+		bson.D{
+			{Key: "tenantId", Value: tenantID},
+			{Key: "snapshot", Value: bson.D{{Key: "$ne", Value: nil}}},
+		},
+		options.Find().SetProjection(bson.D{{Key: "snapshot", Value: 1}}),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var docs []struct {
+		Snapshot *monitor.IssueSnapshot `bson:"snapshot"`
+	}
+	if err := cursor.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]monitor.IssueSnapshot, 0, len(docs))
+	for _, d := range docs {
+		if d.Snapshot != nil {
+			out = append(out, *d.Snapshot)
+		}
+	}
+	return out, nil
 }

@@ -65,6 +65,10 @@ type Tripwire struct {
 	LastChecked     string `json:"lastChecked" bson:"lastChecked"`
 	LastResult      string `json:"lastResult" bson:"lastResult"`
 	Status          string `json:"status" bson:"status"` // Monitoring | Fired | Paused | Resolved
+	// Evaluation bookkeeping written by the monitor scheduler. Timestamps are
+	// RFC3339 UTC — LastChecked/LastResult stay human-readable for display.
+	LastEvaluatedAt  string `json:"lastEvaluatedAt,omitempty" bson:"lastEvaluatedAt,omitempty"`
+	NextEvaluationAt string `json:"nextEvaluationAt,omitempty" bson:"nextEvaluationAt,omitempty"`
 }
 
 // Finding is a detected risk/issue affecting a decision. Findings are owned
@@ -84,6 +88,13 @@ type Finding struct {
 	DetectionMethod string         `json:"detectionMethod" bson:"detectionMethod"`
 	Recommendation  string         `json:"recommendation" bson:"recommendation"`
 	AIExplanation   string         `json:"aiExplanation,omitempty" bson:"aiExplanation,omitempty"`
+	// Monitor linkage: which tripwire produced this finding. Used for
+	// deduplication — at most one non-Resolved finding per tripwire.
+	TripwireID   string `json:"tripwireId,omitempty" bson:"tripwireId,omitempty"`
+	TripwireName string `json:"tripwireName,omitempty" bson:"tripwireName,omitempty"`
+	// ResolvedAt is set when a later Healthy evaluation closes the finding;
+	// the record itself is preserved for history.
+	ResolvedAt string `json:"resolvedAt,omitempty" bson:"resolvedAt,omitempty"`
 }
 
 // Decision is the aggregate root of this domain.

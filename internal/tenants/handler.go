@@ -55,6 +55,26 @@ func (h *Handler) SelectProject(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"projectKey": req.ProjectKey})
 }
 
+// UpdateNotify handles PATCH /api/v1/tenants/notify — body
+// {"email": "...", "notifyResolved": true}. "" email disables alerts.
+func (h *Handler) UpdateNotify(c *gin.Context) {
+	var req struct {
+		Email          string `json:"email"`
+		NotifyResolved bool   `json:"notifyResolved"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	tid := c.GetString("tenantID")
+	if err := h.repo.SetNotifyPrefs(c.Request.Context(), tid, req.Email, req.NotifyResolved); err != nil {
+		util.Error("failed to set notify prefs", "tenant", tid, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save notification preferences"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"email": req.Email, "notifyResolved": req.NotifyResolved})
+}
+
 // Uninstall handles POST /api/v1/tenants/uninstall — invoked by the Forge
 // uninstall lifecycle trigger (or an admin) when the app is removed from a
 // site. Marks the tenant uninstalled; subsequent requests are rejected by

@@ -43,8 +43,16 @@ func (r *Repository) Upsert(ctx context.Context, t *Tenant) error {
 		t.CreatedAt = now
 		t.UpdatedAt = now
 		t.LastSeenAt = now
-		_, err = r.col.InsertOne(ctx, t)
-		return err
+		if _, err = r.col.InsertOne(ctx, t); err != nil {
+			// Two concurrent first-requests can both see "no tenant" and race
+			// the insert — the loser gets E11000. Fall through to the update
+			// path instead of failing the request.
+			if !mongo.IsDuplicateKeyError(err) {
+				return err
+			}
+		} else {
+			return nil
+		}
 	}
 
 	set := bson.D{
@@ -100,6 +108,20 @@ func (r *Repository) MarkUninstalled(ctx context.Context, tenantID string) error
 		bson.D{{Key: "_id", Value: tenantID}},
 		bson.D{{Key: "$set", Value: bson.D{
 			{Key: "status", Value: StatusUninstalled},
+			{Key: "updatedAt", Value: time.Now().UTC()},
+		}}},
+	)
+	return err
+}
+
+// SetNotifyPrefs records where tripwire alert emails go and whether
+// resolution notifications are enabled.
+func (r *Repository) SetNotifyPrefs(ctx context.Context, tenantID, email string, notifyResolved bool) error {
+	_, err := r.col.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: tenantID}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "notifyEmail", Value: email},
+			{Key: "notifyResolved", Value: notifyResolved},
 			{Key: "updatedAt", Value: time.Now().UTC()},
 		}}},
 	)

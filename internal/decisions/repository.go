@@ -159,6 +159,61 @@ func (r *Repository) Update(ctx context.Context, d *Decision, entry HistoryEntry
 	return err
 }
 
+// AppendEvidence pushes new evidence links onto a decision without touching
+// its approved content — used when discovery finds fresh proof for an
+// already-registered decision. The history entry records the provenance.
+func (r *Repository) AppendEvidence(ctx context.Context, id string, links []EvidenceLink, entry HistoryEntry) error {
+	if len(links) == 0 {
+		return nil
+	}
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
+		bson.D{
+			{Key: "$push", Value: bson.D{
+				{Key: "evidence", Value: bson.D{{Key: "$each", Value: links}}},
+				{Key: "history", Value: entry},
+			}},
+		},
+	)
+	return err
+}
+
+// AppendTripwire pushes one tripwire onto a decision's embedded list —
+// atomic $push, used by manual tripwire creation.
+func (r *Repository) AppendTripwire(ctx context.Context, id string, tw Tripwire) error {
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
+		bson.D{{Key: "$push", Value: bson.D{{Key: "tripwires", Value: tw}}}},
+	)
+	return err
+}
+
+// SetFindingsHealth replaces a decision's embedded findings list together
+// with the recomputed health fields — finding changes always move health.
+func (r *Repository) SetFindingsHealth(ctx context.Context, id string, findings []Finding, health string, score int) error {
+	filter, err := tenants.Scope(ctx, bson.D{{Key: "id", Value: id}})
+	if err != nil {
+		return err
+	}
+	_, err = r.col.UpdateOne(ctx,
+		filter,
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "findings", Value: findings},
+			{Key: "health", Value: health},
+			{Key: "healthScore", Value: score},
+		}}},
+	)
+	return err
+}
+
 // SetFindings replaces a decision's embedded findings list. Used by the
 // findings domain when a finding's status changes.
 func (r *Repository) SetFindings(ctx context.Context, id string, findings []Finding) error {
@@ -182,6 +237,89 @@ func (r *Repository) AppendHistory(ctx context.Context, id string, entry History
 	_, err = r.col.UpdateOne(ctx,
 		filter,
 		bson.D{{Key: "$push", Value: bson.D{{Key: "history", Value: entry}}}},
+	)
+	return err
+}
+
+// FindAllByTenant returns every decision for an explicit tenant id. Used by
+// the monitor scheduler, which runs outside HTTP request context.
+func (r *Repository) FindAllByTenant(ctx context.Context, tenantID string) ([]Decision, error) {
+	opts := options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}})
+	cursor, err := r.col.Find(ctx, bson.D{{Key: "tenantId", Value: tenantID}}, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var out []Decision
+	if err := cursor.All(ctx, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []Decision{}
+	}
+	return out, nil
+}
+
+// FindByIDByTenant returns one decision by internal id for an explicit
+// tenant. Returns nil when absent — never crosses tenant boundaries.
+func (r *Repository) FindByIDByTenant(ctx context.Context, tenantID, id string) (*Decision, error) {
+	var d Decision
+	err := r.col.FindOne(ctx, bson.D{
+		{Key: "tenantId", Value: tenantID},
+		{Key: "id", Value: id},
+	}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// FindByIDOrReferenceByTenant is FindByIDOrReference for callers that hold an
+// explicit tenant id instead of a request context (monitor engine, MCP
+// tools). Matches internal id OR human-facing reference, tenant-scoped.
+func (r *Repository) FindByIDOrReferenceByTenant(ctx context.Context, tenantID, idOrRef string) (*Decision, error) {
+	var d Decision
+	err := r.col.FindOne(ctx, bson.D{
+		{Key: "tenantId", Value: tenantID},
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "id", Value: idOrRef}},
+			bson.D{{Key: "reference", Value: idOrRef}},
+		}},
+	}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// ApplyEvaluation persists the result of one monitor evaluation pass on a
+// decision: the mutated tripwire list, findings list, recomputed health and
+// any audit-trail entries — in a single update so readers never see a
+// half-applied state.
+func (r *Repository) ApplyEvaluation(ctx context.Context, tenantID, decisionID string, d *Decision, history []HistoryEntry) error {
+	set := bson.D{
+		{Key: "tripwires", Value: d.Tripwires},
+		{Key: "findings", Value: d.Findings},
+		{Key: "health", Value: d.Health},
+		{Key: "healthScore", Value: d.HealthScore},
+	}
+	update := bson.D{{Key: "$set", Value: set}}
+	if len(history) > 0 {
+		update = append(update, bson.E{Key: "$push", Value: bson.D{{Key: "history", Value: bson.D{{Key: "$each", Value: history}}}}})
+	}
+	_, err := r.col.UpdateOne(ctx,
+		bson.D{
+			{Key: "tenantId", Value: tenantID},
+			{Key: "id", Value: decisionID},
+		},
+		update,
 	)
 	return err
 }
